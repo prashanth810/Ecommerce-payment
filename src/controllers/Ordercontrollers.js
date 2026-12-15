@@ -8,9 +8,8 @@ import { dispatchDelivery } from "../utils/Deliverydispatch.js";
 import { createInvoicePdf, getInvoiceNumber } from "../utils/invoicePdf.js";
 
 
-// keep these the same as the frontend config
 const TAX_RATE = 0.05;
-const DELIVERY = { free: 0, standard: 40, express: 99 };
+const DELIVERY = { free: 0, standard: 0, express: 10 };
 
 // Delivery method → business days range
 const DELIVERY_CONFIG = {

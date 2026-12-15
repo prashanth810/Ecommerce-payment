@@ -27,7 +27,7 @@ const COLOR = {
     head: "#f3f4f6",
 };
 
-const DELIVERY_LABEL = { free: "Free", standard: "Standard", express: "Express" };
+const DELIVERY_LABEL = { free: "Modern", standard: "Standard", express: "Express" };
 const DELIVERY_DAYS = { free: 3, standard: 2, express: 1 };
 
 const LEFT = 35;
