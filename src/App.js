@@ -66,6 +66,10 @@ app.get("/", (req, res) => {
 })
 
 // Swagger documentation
+app.get("/api-docs", (req, res, next) => {
+    if (req.path.endsWith("/")) return next();
+    return res.redirect(301, "/api-docs/");
+});
 app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
 // payment routes
