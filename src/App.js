@@ -8,6 +8,9 @@ import Orderroute from "./routes/Orderroute.js";
 import startOrderGrpcServer from "./grpc/Ordergrpcserver.js";
 import { startDispatchReconciler } from "./utils/Deliverydispatch.js";
 import healthRouter from "./health/health.routes.js";
+// Swagger imports
+import swaggerUi from "swagger-ui-express";
+import swaggerSpec from "./config/swagger.js";
 
 
 
@@ -61,6 +64,9 @@ app.get("/", (req, res) => {
         note: "PAYMENT / ORDER service. /api/auth/v4/* is forwarded to the address service.",
     });
 })
+
+// Swagger documentation
+app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
 // payment routes
 app.use(API_BASE, Paymentroute);
@@ -126,6 +132,7 @@ app.use((error, req, res, next) => {
 ConnectionDb().then(() => {
     app.listen(PORT, () => {
         console.log(`server started at http://localhost:${PORT}`);
+        console.log(`Swagger Docs: http://localhost:${PORT}/api-docs`);
     });
     startOrderGrpcServer();      // rider service reports pickup / delivered here
     startDispatchReconciler();   // retries orders that could not be sent to riders
