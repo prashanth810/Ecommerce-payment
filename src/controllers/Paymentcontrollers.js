@@ -1,9 +1,10 @@
 import crypto from "crypto";
+import grpc from "@grpc/grpc-js";
 import mongoose from "mongoose";
 import PaymentModel from "../models/PaymentModel.js";
 import OrderModel from "../models/OrderModel.js";
 import Envs from "../utils/Envs.js";
-import { clearcart, reducestock, restorestock, canceldelivery } from "../utils/grpcHelper.js";
+import { clearcart, reducestock, restorestock, canceldelivery, getAdminMetrics } from "../utils/grpcHelper.js";
 import { dispatchDelivery } from "../utils/Deliverydispatch.js";
 
 // ---------- helpers ----------
@@ -19,6 +20,65 @@ const safeEqual = (a, b) => {
 
 const serverError = (res) =>
     res.status(500).json({ success: false, message: "Something went wrong. Please try again." });
+
+const parseDateOnly = (value) => {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+    const date = new Date(`${value}T00:00:00.000Z`);
+    return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value ? date : null;
+};
+
+const makePeriod = (start, end) => {
+    const endExclusive = new Date(end);
+    endExclusive.setUTCDate(endExclusive.getUTCDate() + 1);
+    return {
+        from: start.toISOString().slice(0, 10),
+        to: end.toISOString().slice(0, 10),
+        start,
+        endExclusive,
+    };
+};
+
+const getComparisonPeriods = (from, to) => {
+    if (from === undefined && to === undefined) {
+        const now = new Date();
+        const allTimeStart = new Date(Date.UTC(1970, 0, 1));
+        const currentEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+        const previousMonthLastDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0)).getUTCDate();
+        const previousEnd = new Date(Date.UTC(
+            now.getUTCFullYear(),
+            now.getUTCMonth() - 1,
+            Math.min(now.getUTCDate(), previousMonthLastDay),
+        ));
+        return {
+            current: makePeriod(allTimeStart, currentEnd),
+            previous: makePeriod(allTimeStart, previousEnd),
+            comparisonLabel: "vs last month",
+        };
+    }
+
+    const currentStart = parseDateOnly(from);
+    const currentEnd = parseDateOnly(to);
+    if (!currentStart || !currentEnd || currentStart > currentEnd) return null;
+
+    const durationDays = Math.round((currentEnd - currentStart) / 86400000) + 1;
+    const previousEnd = new Date(currentStart);
+    previousEnd.setUTCDate(previousEnd.getUTCDate() - 1);
+    const previousStart = new Date(previousEnd);
+    previousStart.setUTCDate(previousStart.getUTCDate() - durationDays + 1);
+
+    return {
+        current: makePeriod(currentStart, currentEnd),
+        previous: makePeriod(previousStart, previousEnd),
+        comparisonLabel: "vs previous period",
+    };
+};
+
+const getPercentageChange = (current, previous) => ({
+    percentChange: previous === 0
+        ? current === 0 ? 0 : null
+        : Number((((current - previous) / previous) * 100).toFixed(1)),
+    direction: current > previous ? "up" : current < previous ? "down" : "flat",
+});
 
 // COD status changes are only for staff (change the role names to match your auth)
 const COD_ROLES = ["admin", "delivery"];
@@ -325,4 +385,120 @@ const Getpayment = async (req, res) => {
     }
 };
 
-export { Createpayment, Verifypayment, Failpayment, Makecodpaid, Makecodfailed, Getpayment };
+// ---------- get total revenue ----------
+
+const gettotalrevenue = async (req, res) => {
+    const role = req?.user?.role;
+    try {
+        if (role !== "admin") {
+            return res.status(403).json({ success: false, message: "You are not authorized. Only admin can access this endpoint." });
+        }
+
+        const { from, to } = req.query;
+        const periods = getComparisonPeriods(from, to);
+        if (!periods) {
+            return res.status(400).json({
+                success: false,
+                message: "Provide both from and to as valid YYYY-MM-DD dates, with from on or before to.",
+            });
+        }
+
+        const loadMetrics = async (period) => {
+            // from/to are Indian dates, so shift the UTC boundaries back by 5:30
+            const IST_OFFSET = 330 * 60 * 1000;
+            const dateFilter = {
+                $gte: new Date(period.start.getTime() - IST_OFFSET),
+                $lt: new Date(period.endExclusive.getTime() - IST_OFFSET),
+            };
+
+            // same rule as the user side: unpaid / abandoned checkouts are not real orders
+            const realOrders = {
+                createdAt: dateFilter,
+                $nor: [
+                    { orderStatus: "PENDING_PAYMENT" },
+                    { orderStatus: "CANCELLED", cancelledAt: { $exists: false } },
+                ],
+            };
+            const capturedPaymentFilter = {
+                paymentStatus: { $in: ["SUCCESS", "REFUND"] },
+                isPaid: true,
+                paymentDate: dateFilter,
+            };
+
+            const sumOf = async (Model, match, field) => {
+                const [row] = await Model.aggregate([
+                    { $match: match },
+                    { $group: { _id: null, total: { $sum: field } } },
+                ]);
+                return Number((row?.total || 0).toFixed(2));
+            };
+
+            const [
+                authMetrics,
+                totalRevenue,
+                refundedAmount,
+                totalOrderValue,
+                completedPayments,
+                totalOrders,
+                completedOrders,
+                cancelledOrders,
+            ] = await Promise.all([
+                // start from 1970 so users/vendors are the total up to the "to" date
+                getAdminMetrics({ fromDate: "1970-01-01", toDate: period.to }),
+                // Gross captured payment value includes payments later refunded.
+                sumOf(PaymentModel, capturedPaymentFilter, "$ammount"),
+                sumOf(PaymentModel, { paymentStatus: "REFUND", refundedAt: dateFilter }, "$ammount"),
+                sumOf(OrderModel, { ...realOrders, orderStatus: { $ne: "CANCELLED" } }, "$total"),
+                PaymentModel.countDocuments(capturedPaymentFilter),
+                OrderModel.countDocuments({ createdAt: dateFilter }),
+                OrderModel.countDocuments({ orderStatus: "DELIVERED", deliveredAt: dateFilter }),
+                OrderModel.countDocuments({ orderStatus: "CANCELLED", cancelledAt: dateFilter }),
+            ]);
+
+            return {
+                totalRevenue,
+                refundedAmount,
+                totalOrderValue,
+                completedPayments,
+                totalOrders,
+                completedOrders,
+                cancelledOrders,
+                totalUsers: Number(authMetrics.totalUsers),
+                activeVendors: Number(authMetrics.activeVendors),
+                suspendedVendors: Number(authMetrics.suspendedVendors),
+            };
+        };
+
+        const [current, previous] = await Promise.all([
+            loadMetrics(periods.current),
+            loadMetrics(periods.previous),
+        ]);
+        const changes = Object.fromEntries(
+            Object.keys(current).map((metric) => [
+                metric,
+                { ...getPercentageChange(current[metric], previous[metric]), label: periods.comparisonLabel },
+            ])
+        );
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                ...current,
+                changes,
+                period: { from: periods.current.from, to: periods.current.to },
+                comparedPeriod: { from: periods.previous.from, to: periods.previous.to },
+            },
+        });
+    } catch (error) {
+        console.error("Admin metrics error:", error.message);
+        if (error.code === grpc.status.UNAVAILABLE || error.code === grpc.status.DEADLINE_EXCEEDED) {
+            return res.status(503).json({
+                success: false,
+                message: "Authservice is currently unavailable. Please try again.",
+            });
+        }
+        return serverError(res);
+    }
+};
+
+export { Createpayment, Verifypayment, Failpayment, Makecodpaid, Makecodfailed, Getpayment,gettotalrevenue };

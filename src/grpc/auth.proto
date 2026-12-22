@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package auth;
+
+service AuthService {
+  rpc GetAdminMetrics (AdminMetricsRequest) returns (AdminMetricsResponse);
+}
+
+message AdminMetricsRequest {
+  string fromDate = 1;
+  string toDate = 2;
+}
+
+message AdminMetricsResponse {
+  bool success = 1;
+  string message = 2;
+  int64 totalUsers = 3;
+  int64 activeVendors = 4;
+  int64 suspendedVendors = 5;
+}

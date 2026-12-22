@@ -55,6 +55,18 @@ const getRiderClient = () => {
     return riderClient;
 };
 
+let authClient;
+const getAuthClient = () => {
+    if (!authClient) {
+        const proto = loadProto("auth.proto");
+        authClient = new proto.auth.AuthService(
+            Envs.AUTH_GRPC_URL,
+            grpc.credentials.createInsecure()
+        );
+    }
+    return authClient;
+};
+
 // one place that adds the shared key + a 5 second timeout to every call
 const callGrpc = (client, method, payload) =>
     new Promise((resolve, reject) => {
@@ -66,6 +78,17 @@ const callGrpc = (client, method, payload) =>
             resolve(response);
         });
     });
+
+const getAdminMetrics = async ({ fromDate, toDate } = {}) => {
+    const response = await callGrpc(getAuthClient(), "GetAdminMetrics", {
+        fromDate: fromDate || "",
+        toDate: toDate || "",
+    });
+    if (!response?.success) {
+        throw new Error(response?.message || "Authservice could not return admin metrics.");
+    }
+    return response;
+};
 
 // Address lookup uses the authenticated HTTP API so order placement does not
 // depend on the address service's separately configured gRPC endpoint.
@@ -313,4 +336,4 @@ const canceldelivery = async (orderId, reason) => {
     }
 };
 
-export { createdelivery, canceldelivery, getaddress, getcartitems, clearcart, getsingleproduct, reducestock, restorestock };
+export { createdelivery, canceldelivery, getaddress, getcartitems, clearcart, getsingleproduct, reducestock, restorestock, getAdminMetrics };

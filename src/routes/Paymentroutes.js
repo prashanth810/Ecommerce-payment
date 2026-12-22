@@ -9,6 +9,7 @@ import {
     Makecodpaid,
     Makecodfailed,
     Getpayment,
+    gettotalrevenue,
 } from "../controllers/Paymentcontrollers.js";
 
 const Paymentroute = express.Router();
@@ -246,6 +247,15 @@ Paymentroute.patch("/payment/failed/:orderId", Ratelimit(60 * 1000, 10, 5 * 60 *
  *       500:
  *         description: Internal server error
  */
+// Keep this specific route above /payment/:orderId so "getrevenue" is not
+// interpreted as an order ID and rejected by the router parameter validator.
+Paymentroute.get(
+    "/payment/getrevenue",
+    Ratelimit(60 * 1000, 10, 5 * 60 * 1000),
+    Authmiddleware,
+    gettotalrevenue
+);
+
 // get my payment for an order
 Paymentroute.get("/payment/:orderId", Ratelimit(60 * 1000, 20, 5 * 60 * 1000), Authmiddleware, Getpayment);
 
@@ -358,5 +368,142 @@ Paymentroute.patch("/cod/:orderId", Ratelimit(60 * 1000, 10, 5 * 60 * 1000), Aut
  *         description: Internal server error
  */
 Paymentroute.patch("/cod/:orderId/failed", Ratelimit(60 * 1000, 10, 5 * 60 * 1000), Authmiddleware, Makecodfailed);
+
+/**
+ * @swagger
+ * /api/auth/v5/payment/getrevenue:
+ *   get:
+ *     summary: Get Admin Dashboard Metrics
+ *     description: Get gross revenue from all captured paid payments (including subsequently refunded payments), payment and order counts, order value, cancellations, users, vendors, and percentage changes. Without dates, returns lifetime totals through today versus lifetime totals through the equivalent date last month. Custom from/to dates return period totals compared with the immediately preceding period of equal length.
+ *     tags:
+ *       - Payment
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: from
+ *         required: false
+ *         schema:
+ *           type: string
+ *           format: date
+ *         description: Optional first Indian calendar date. Supply together with to to request a custom period; omit both for lifetime totals.
+ *       - in: query
+ *         name: to
+ *         required: false
+ *         schema:
+ *           type: string
+ *           format: date
+ *         description: Optional last Indian calendar date to include (inclusive). Supply together with from to request a custom period; omit both for lifetime totals through today.
+ *     responses:
+ *       200:
+ *         description: Dashboard metrics fetched successfully
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 success:
+ *                   type: boolean
+ *                   example: true
+ *                 data:
+ *                   type: object
+ *                   properties:
+ *                     totalRevenue:
+ *                       type: number
+ *                       description: Gross sum of captured paid payment amounts in the selected date range, including payments later refunded. Pending and failed unpaid payments are excluded.
+ *                       example: 42000
+ *                     refundedAmount:
+ *                       type: number
+ *                       description: Amount refunded in the selected date range.
+ *                       example: 1250
+ *                     totalOrderValue:
+ *                       type: number
+ *                       description: Order value for eligible orders created in the selected date range.
+ *                       example: 43500
+ *                     completedPayments:
+ *                       type: integer
+ *                       description: Count of captured paid payments in the selected date range, including payments later refunded.
+ *                       example: 118
+ *                     totalOrders:
+ *                       type: integer
+ *                       description: Count of all orders created in the selected date range, including pending and cancelled orders, matching the complete order list.
+ *                       example: 125
+ *                     completedOrders:
+ *                       type: integer
+ *                       description: Count of delivered orders in the selected date range.
+ *                       example: 98
+ *                     cancelledOrders:
+ *                       type: integer
+ *                       description: Count of cancelled orders in the selected date range.
+ *                       example: 4
+ *                     totalUsers:
+ *                       type: integer
+ *                       description: Registered users created on or before the selected period end date.
+ *                       example: 80
+ *                     activeVendors:
+ *                       type: integer
+ *                       description: Vendor accounts created by the selected period end date that are active and not suspended.
+ *                       example: 12
+ *                     suspendedVendors:
+ *                       type: integer
+ *                       description: Vendor accounts created by the selected period end date that are suspended.
+ *                       example: 2
+ *                     changes:
+ *                       type: object
+ *                       description: Percentage change versus comparison period. percentChange is null when previous period has no records.
+ *                       properties:
+ *                         totalRevenue:
+ *                           $ref: '#/components/schemas/MetricChange'
+ *                         refundedAmount:
+ *                           $ref: '#/components/schemas/MetricChange'
+ *                         totalOrderValue:
+ *                           $ref: '#/components/schemas/MetricChange'
+ *                         completedPayments:
+ *                           $ref: '#/components/schemas/MetricChange'
+ *                         totalOrders:
+ *                           $ref: '#/components/schemas/MetricChange'
+ *                         completedOrders:
+ *                           $ref: '#/components/schemas/MetricChange'
+ *                         cancelledOrders:
+ *                           $ref: '#/components/schemas/MetricChange'
+ *                         totalUsers:
+ *                           $ref: '#/components/schemas/MetricChange'
+ *                         activeVendors:
+ *                           $ref: '#/components/schemas/MetricChange'
+ *                         suspendedVendors:
+ *                           $ref: '#/components/schemas/MetricChange'
+ *                     period:
+ *                       type: object
+ *                       description: Current lifetime-to-date period by default, or the requested custom period.
+ *                       properties:
+ *                         from:
+ *                           type: string
+ *                           format: date
+ *                         to:
+ *                           type: string
+ *                           format: date
+ *                     comparedPeriod:
+ *                       type: object
+ *                       description: Lifetime totals through the same calendar date last month by default, or the previous equal-length custom period.
+ *                       properties:
+ *                         from:
+ *                           type: string
+ *                           format: date
+ *                         to:
+ *                           type: string
+ *                           format: date
+ *       401:
+ *         description: Unauthorized - Invalid or missing token
+ *       400:
+ *         description: Invalid or incomplete date range
+ *       403:
+ *         description: Admin access required
+ *       503:
+ *         description: Authservice is unavailable
+ *       429:
+ *         description: Too many requests - Rate limit exceeded
+ *       500:
+ *         description: Internal server error
+ */
 
 export default Paymentroute;
