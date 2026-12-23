@@ -8,6 +8,10 @@ const orderItemSchema = new mongoose.Schema({
     name: {
         type: String,
     },
+    category: {
+        type: String,
+        trim: true,
+    },
     weight: {
         type: String,
     },

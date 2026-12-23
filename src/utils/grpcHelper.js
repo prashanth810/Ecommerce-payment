@@ -257,6 +257,8 @@ const getsingleproduct = async (productId) => {
     return {
         id: String(product._id || product.id || productId),
         name: product.name || "",
+        category: product.category?.name || product.category_name || product.categoryName
+            || product.category?.category_name || (typeof product.category === "string" ? product.category : ""),
         thumbnail: product.thumbnail || "",
         images: Array.isArray(product.images) ? product.images : [],
         is_active: product.is_active !== false,

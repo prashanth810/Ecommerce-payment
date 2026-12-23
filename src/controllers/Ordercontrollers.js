@@ -185,6 +185,7 @@ const Placeorder = async (req, res) => {
             items.push({
                 productId: pid,
                 name: product.name,
+                category: product.category || "Uncategorized",
                 weight: variant.weight,
                 price: Number(variant.selling_price),
                 quantity: qty,

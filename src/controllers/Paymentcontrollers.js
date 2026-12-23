@@ -21,6 +21,75 @@ const safeEqual = (a, b) => {
 const serverError = (res) =>
     res.status(500).json({ success: false, message: "Something went wrong. Please try again." });
 
+const getProductCategories = async (productIds) => {
+    const normalizeBaseUrl = (baseUrl) => {
+        const base = baseUrl.replace(/\/+$/, "");
+        return /\/api\/auth\/v2$/i.test(base) ? base : `${base}/api/auth/v2`;
+    };
+    const bases = process.env.NODE_ENV === "production"
+        ? [normalizeBaseUrl(Envs.PRODUCT_API_URL)]
+        : [
+            `http://localhost:${process.env.PRODUCT_SERVICE_PORT || 2001}/api/auth/v2`,
+            normalizeBaseUrl(Envs.PRODUCT_API_URL),
+        ];
+    const remainingIds = new Set(productIds.map(String));
+    const categories = new Map();
+    let lastError;
+
+    for (const baseUrl of [...new Set(bases)]) {
+        const pageLimit = 500;
+        let page = 1;
+        let totalPages = 1;
+
+        try {
+            while (remainingIds.size && page <= totalPages) {
+                const response = await fetch(
+                    `${baseUrl}/allproducts?page=${page}&limit=${pageLimit}`,
+                    { signal: AbortSignal.timeout(20000) }
+                );
+                if (!response.ok) {
+                    throw new Error(`Product service returned HTTP ${response.status}`);
+                }
+
+                const result = await response.json();
+                if (!result?.success || !Array.isArray(result.data)) {
+                    throw new Error("Product service returned an invalid products list");
+                }
+
+                totalPages = Math.max(1, Number(result.pagination?.totalPages) || 1);
+                for (const product of result.data) {
+                    const productId = String(product._id || product.id || "");
+                    if (!remainingIds.has(productId)) continue;
+
+                    const rawCategory = product.category;
+                    const category = (
+                        typeof rawCategory === "string"
+                            ? rawCategory
+                            : rawCategory?.name || rawCategory?.category_name
+                    ) || product.category_name || product.categoryName || "";
+
+                    if (typeof category === "string" && category.trim()) {
+                        categories.set(productId, category.trim());
+                        remainingIds.delete(productId);
+                    }
+                }
+
+                if (result.data.length === 0) break;
+                page += 1;
+            }
+
+        } catch (error) {
+            lastError = error;
+            console.error(`Product category lookup failed for ${baseUrl}:`, error.message);
+        }
+
+        if (remainingIds.size === 0) break;
+    }
+
+    if (categories.size) return categories;
+    throw lastError || new Error("Product service is unavailable");
+};
+
 const parseDateOnly = (value) => {
     if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
     const date = new Date(`${value}T00:00:00.000Z`);
@@ -501,4 +570,173 @@ const gettotalrevenue = async (req, res) => {
     }
 };
 
-export { Createpayment, Verifypayment, Failpayment, Makecodpaid, Makecodfailed, Getpayment,gettotalrevenue };
+// ---------- daily revenue for the last 7 days, including today (admin) ----------
+const getweeklyrevenue = async (req, res) => {
+    if (req?.user?.role !== "admin") {
+        return res.status(403).json({ success: false, message: "You are not authorized. Only admin can access this endpoint." });
+    }
+
+    try {
+        const DAY = 86400000;
+        const IST_OFFSET = 330 * 60 * 1000;
+
+        // today's date in India, stored as UTC midnight
+        const today = new Date(Math.floor((Date.now() + IST_OFFSET) / DAY) * DAY);
+        const start = new Date(today.getTime() - 6 * DAY);
+        const previousStart = new Date(start.getTime() - 7 * DAY);
+
+        const rows = await PaymentModel.aggregate([
+            {
+                $match: {
+                    paymentStatus: { $in: ["SUCCESS", "REFUND"] },
+                    isPaid: true,
+                    paymentDate: {
+                        $gte: new Date(previousStart.getTime() - IST_OFFSET),
+                        $lt: new Date(today.getTime() + DAY - IST_OFFSET),
+                    },
+                },
+            },
+            {
+                $group: {
+                    _id: { $dateToString: { format: "%Y-%m-%d", date: "$paymentDate", timezone: "+05:30" } },
+                    revenue: { $sum: "$ammount" },
+                    payments: { $sum: 1 },
+                },
+            },
+        ]);
+
+        const byDate = new Map(rows.map((row) => [row._id, row]));
+        const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+        // always 7 entries, days without payments are 0
+        const days = Array.from({ length: 7 }, (_, i) => {
+            const date = new Date(start.getTime() + i * DAY);
+            const key = date.toISOString().slice(0, 10);
+            return {
+                date: key,
+                day: names[date.getUTCDay()],
+                revenue: Number((byDate.get(key)?.revenue || 0).toFixed(2)),
+                payments: byDate.get(key)?.payments || 0,
+            };
+        });
+
+        const totalRevenue = Number(days.reduce((sum, d) => sum + d.revenue, 0).toFixed(2));
+
+        // the 7 days before this period, for "vs previous period"
+        const startKey = days[0].date;
+        const previousRevenue = Number(
+            rows.filter((row) => row._id < startKey).reduce((sum, row) => sum + row.revenue, 0).toFixed(2)
+        );
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                totalRevenue,
+                previousRevenue,
+                change: { ...getPercentageChange(totalRevenue, previousRevenue), label: "vs previous period" },
+                period: { from: days[0].date, to: days[6].date },
+                days,
+            },
+        });
+    } catch (error) {
+        console.error("Weekly revenue error:", error.message);
+        return serverError(res);
+    }
+};
+
+// ---------- top selling categories (admin) ----------
+const gettopcategories = async (req, res) => {
+    if (req?.user?.role !== "admin") {
+        return res.status(403).json({ success: false, message: "You are not authorized. Only admin can access this endpoint." });
+    }
+
+    try {
+        const uncategorizedProducts = await OrderModel.aggregate([
+            { $match: { orderStatus: { $nin: ["PENDING_PAYMENT", "CANCELLED"] } } },
+            { $unwind: "$items" },
+            {
+                $match: {
+                    "items.status": { $ne: "CANCELLED" },
+                    $or: [
+                        { "items.category": { $exists: false } },
+                        { "items.category": null },
+                        { "items.category": "" },
+                    ],
+                },
+            },
+            { $group: { _id: "$items.productId" } },
+        ]);
+
+        if (uncategorizedProducts.length) {
+            const productIds = uncategorizedProducts.map(({ _id }) => String(_id));
+            let productCategories = new Map();
+            try {
+                productCategories = await getProductCategories(productIds);
+            } catch (error) {
+                console.error("Top categories product lookup failed:", error.message);
+            }
+
+            const updates = [...productCategories].map(([productId, category]) => ({
+                updateMany: {
+                    filter: { "items.productId": productId },
+                    update: { $set: { "items.$[item].category": category } },
+                    arrayFilters: [
+                        {
+                            "item.productId": productId,
+                            $or: [
+                                { "item.category": { $exists: false } },
+                                { "item.category": null },
+                                { "item.category": "" },
+                            ],
+                        },
+                    ],
+                },
+            }));
+
+            if (updates.length) {
+                await OrderModel.bulkWrite(updates);
+            }
+        }
+
+        // Categories are snapshotted on each order item so this endpoint does
+        // not need a product-service lookup after legacy records are backfilled.
+        const categories = await OrderModel.aggregate([
+            { $match: { orderStatus: { $nin: ["PENDING_PAYMENT", "CANCELLED"] } } },
+            { $unwind: "$items" },
+            { $match: { "items.status": { $ne: "CANCELLED" } } },
+            {
+                $group: {
+                    _id: {
+                        $cond: [
+                            { $eq: [{ $ifNull: ["$items.category", ""] }, ""] },
+                            "Uncategorized",
+                            "$items.category",
+                        ],
+                    },
+                    unitsSold: { $sum: "$items.quantity" },
+                    sales: { $sum: { $multiply: ["$items.price", "$items.quantity"] } },
+                },
+            },
+            { $sort: { sales: -1 } },
+        ]);
+
+        const allSales = categories.reduce((sum, category) => sum + category.sales, 0);
+
+        // only the top 5
+        const topCategories = categories
+            .slice(0, 5)
+            .map((category) => ({
+                category: category._id,
+                unitsSold: category.unitsSold,
+                sales: Number(category.sales.toFixed(2)),
+                percentage: allSales ? Number(((category.sales / allSales) * 100).toFixed(1)) : 0,
+            }));
+
+        return res.status(200).json({ success: true, data: topCategories });
+    } catch (error) {
+        console.error("Top categories error:", error.message);
+        return serverError(res);
+    }
+};
+
+export { Createpayment, Verifypayment, Failpayment, Makecodpaid, Makecodfailed, Getpayment,gettotalrevenue, getweeklyrevenue, gettopcategories };

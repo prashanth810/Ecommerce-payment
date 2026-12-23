@@ -10,6 +10,8 @@ import {
     Makecodfailed,
     Getpayment,
     gettotalrevenue,
+    getweeklyrevenue,
+    gettopcategories,
 } from "../controllers/Paymentcontrollers.js";
 
 const Paymentroute = express.Router();
@@ -254,6 +256,123 @@ Paymentroute.get(
     Ratelimit(60 * 1000, 10, 5 * 60 * 1000),
     Authmiddleware,
     gettotalrevenue
+);
+
+/**
+ * @swagger
+ * /api/auth/v5/payment/getrevenue/weekly:
+ *   get:
+ *     summary: Get daily revenue for the last 7 days (admin)
+ *     description: Automatically returns the last 7 days including today in Indian time, compared with the 7 days before, for the dashboard chart. No query parameters. Days without payments are 0. Includes payments that were later refunded.
+ *     tags:
+ *       - Payment
+ *     security:
+ *       - BearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Daily revenue fetched successfully
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 success:
+ *                   type: boolean
+ *                   example: true
+ *                 data:
+ *                   type: object
+ *                   properties:
+ *                     totalRevenue:
+ *                       type: number
+ *                       example: 187.95
+ *                     previousRevenue:
+ *                       type: number
+ *                       example: 0
+ *                     change:
+ *                       $ref: '#/components/schemas/MetricChange'
+ *                     period:
+ *                       type: object
+ *                       properties:
+ *                         from:
+ *                           type: string
+ *                           format: date
+ *                           example: "2026-12-17"
+ *                         to:
+ *                           type: string
+ *                           format: date
+ *                           example: "2026-12-23"
+ *                     days:
+ *                       type: array
+ *                       items:
+ *                         type: object
+ *                         properties:
+ *                           date:
+ *                             type: string
+ *                             format: date
+ *                             example: "2026-12-23"
+ *                           day:
+ *                             type: string
+ *                             example: Wed
+ *                           revenue:
+ *                             type: number
+ *                             example: 187.95
+ *                           payments:
+ *                             type: integer
+ *                             example: 1
+ *       401:
+ *         description: Token missing or invalid
+ *       403:
+ *         description: Only admin can access
+ *       429:
+ *         description: Too many requests
+ *       500:
+ *         description: Internal server error
+ */
+Paymentroute.get(
+    "/payment/getrevenue/weekly",
+    Ratelimit(60 * 1000, 30, 5 * 60 * 1000),
+    Authmiddleware,
+    getweeklyrevenue
+);
+
+/**
+ * @swagger
+ * /api/auth/v5/payment/topcategories:
+ *   get:
+ *     summary: Get top 5 selling categories (admin)
+ *     description: All-time top 5 categories by item sales value, excluding unpaid and cancelled orders and items.
+ *     tags:
+ *       - Payment
+ *     security:
+ *       - BearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Top categories fetched successfully
+ *         content:
+ *           application/json:
+ *             example:
+ *               success: true
+ *               data:
+ *                 - category: Fruits
+ *                   unitsSold: 3
+ *                   sales: 150
+ *                   percentage: 100
+ *       401:
+ *         description: Token missing or invalid
+ *       403:
+ *         description: Only admin can access
+ *       429:
+ *         description: Too many requests
+ *       500:
+ *         description: Internal server error
+ *       503:
+ *         description: Product service unavailable
+ */
+Paymentroute.get(
+    "/payment/topcategories",
+    Ratelimit(60 * 1000, 10, 5 * 60 * 1000),
+    Authmiddleware,
+    gettopcategories
 );
 
 // get my payment for an order
