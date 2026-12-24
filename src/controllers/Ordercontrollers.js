@@ -237,28 +237,48 @@ const Placeorder = async (req, res) => {
         });
 
         if (paymentMethod === "COD") {
-            await PaymentModel.create({
-                userId,
-                orderId: order._id,
-                ammount: total,
-                paymentMethod: "COD",
-                paymentStatus: "PENDING",
-                isPaid: false,
-                is_refund: false,
-            });
+            // Stock stays reduced ONLY if the whole order succeeds
+            let stockReduced = false;
+            try {
+                stockReduced = await adjustOrderStock(items, "reduce");
 
-            const inventoryReserved = await adjustOrderStock(items, "reduce");
-            if (!inventoryReserved) {
-                await OrderModel.updateOne({ _id: order._id }, { $set: { orderStatus: "CANCELLED" } });
+                if (stockReduced) {
+                    await PaymentModel.create({
+                        userId,
+                        orderId: order._id,
+                        ammount: total,
+                        paymentMethod: "COD",
+                        paymentStatus: "PENDING",
+                        isPaid: false,
+                        is_refund: false,
+                    });
+
+                    order.inventoryReserved = true;
+                    await order.save();
+                }
+            } catch (codError) {
+                // something failed after the stock was reduced -> put it back and close the order
+                const restored = stockReduced ? await adjustOrderStock(items, "restore") : true;
+                if (!restored) {
+                    console.error("Stock restore failed, fix manually. Order:", String(order._id));
+                }
+                await OrderModel.updateOne(
+                    { _id: order._id },
+                    { $set: { orderStatus: "CANCELLED", inventoryReserved: !restored } }
+                );
                 await PaymentModel.updateOne(
                     { orderId: order._id, paymentStatus: "PENDING" },
-                    { $set: { paymentStatus: "FAILED", failureReason: "Inventory reservation failed", failedAt: new Date() } }
+                    { $set: { paymentStatus: "FAILED", failureReason: "Order could not be completed", failedAt: new Date() } }
                 );
+                throw codError;
+            }
+
+            if (!stockReduced) {
+                // nothing was decreased -> just close the order
+                await OrderModel.updateOne({ _id: order._id }, { $set: { orderStatus: "CANCELLED" } });
                 return res.status(503).json({ success: false, message: "Could not reserve product stock. Please try again." });
             }
 
-            order.inventoryReserved = true;
-            await order.save();
             await clearcart(userId, req.headers.authorization);
 
             // COD is confirmed right now -> send it to the riders (never throws, retried automatically if the rider service is down)
@@ -606,5 +626,5 @@ const Cancelorder = async (req, res) => {
 
 // old name kept so existing routes / imports don't break
 const Cancelpendingorder = Cancelorder;
-
+ 
 export { Placeorder, Getmyorders, Getsingleorder, Cancelorder, Cancelpendingorder, Getinvoice };

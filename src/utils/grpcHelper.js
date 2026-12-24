@@ -200,13 +200,18 @@ const clearcart = async (userId, authorization) => {
     }
 };
 
+const getProductApiBaseUrl = () => {
+    const base = String(Envs.PRODUCT_API_URL || "").trim().replace(/\/+$/, "");
+    return /\/api\/auth\/v2$/i.test(base) ? base : `${base}/api/auth/v2`;
+};
+
 // Product details via the public catalog API. The gRPC endpoint is separate
 // from the production HTTP service and may not be reachable from the payment host.
 const getsingleproduct = async (productId) => {
     let response;
     try {
         response = await fetch(
-            `${Envs.PRODUCT_API_URL}/product/${encodeURIComponent(productId)}`,
+            `${getProductApiBaseUrl()}/product/${encodeURIComponent(productId)}`,
             { signal: AbortSignal.timeout(20000) }
         );
     } catch (error) {
@@ -262,8 +267,7 @@ const getsingleproduct = async (productId) => {
     };
 };
 
-// Reduce stock for a single item after a confirmed order.
-// Returns true on success, false on failure (non-fatal — order is already saved).
+// Productservice owns inventory; require it to confirm the saved variant count.
 const reducestock = async (productId, weight, quantity) => {
     return updateStockOverHttp("reduce", {
         productId: String(productId),
@@ -318,7 +322,7 @@ const updateStockOverHttp = async (operation, payload) => {
 
     try {
         const response = await fetch(
-            `${Envs.PRODUCT_API_URL}/internal/inventory/${operation}`,
+            `${getProductApiBaseUrl()}/internal/inventory/${operation}`,
             {
                 method: "POST",
                 headers: {
@@ -330,13 +334,29 @@ const updateStockOverHttp = async (operation, payload) => {
             }
         );
         const result = await response.json();
-        if (!response.ok || !result?.success) {
-            console.error(`Paymentservice inventory ${operation} failed:`, result?.message || `HTTP ${response.status}`);
+        const updatedVariant = result?.data;
+        const matchesRequestedVariant =
+            String(updatedVariant?.productId) === payload.productId &&
+            updatedVariant?.weight === payload.weight &&
+            Number.isSafeInteger(Number(updatedVariant?.stock)) &&
+            Number.isSafeInteger(Number(updatedVariant?.stock_quantity));
+
+        if (!response.ok || !result?.success || !matchesRequestedVariant) {
+            const reason = !matchesRequestedVariant && response.ok && result?.success
+                ? "Productservice did not confirm the updated product and variant stock"
+                : result?.message || `HTTP ${response.status}`;
+            console.error(
+                `Paymentservice inventory ${operation} failed for ${payload.productId} / ${payload.weight} x ${payload.quantity}:`,
+                reason
+            );
             return false;
         }
         return true;
     } catch (error) {
-        console.error(`Paymentservice inventory ${operation} HTTP error:`, error.message);
+        console.error(
+            `Paymentservice inventory ${operation} HTTP error for ${payload.productId} / ${payload.weight}:`,
+            error.message
+        );
         return false;
     }
 };
