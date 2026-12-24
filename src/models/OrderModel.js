@@ -65,6 +65,9 @@ const OrderSchema = new mongoose.Schema(
         paymentMethod: {
             type: String, enum: ["COD", "ONLINE"], required: true
         },
+        inventoryReserved: {
+            type: Boolean,
+        },
         razorpay_order_id: {
             type: String
         },

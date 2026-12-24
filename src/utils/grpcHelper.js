@@ -30,19 +30,6 @@ const getCartClient = () => {
     return cartClient;
 };
 
-let productClient;
-const getProductClient = () => {
-    if (!process.env.PRODUCT_GRPC_URL) return null;
-    if (!productClient) {
-        const proto = loadProto("product.proto");
-        productClient = new proto.product.ProductService(
-            process.env.PRODUCT_GRPC_URL,
-            grpc.credentials.createInsecure()
-        );
-    }
-    return productClient;
-};
-
 let riderClient;
 const getRiderClient = () => {
     if (!riderClient) {
@@ -278,40 +265,78 @@ const getsingleproduct = async (productId) => {
 // Reduce stock for a single item after a confirmed order.
 // Returns true on success, false on failure (non-fatal — order is already saved).
 const reducestock = async (productId, weight, quantity) => {
-    try {
-        const client = getProductClient();
-        if (!client) return false;
-        const response = await callGrpc(client, "ReduceStock", {
-            productId: String(productId),
-            weight: String(weight),
-            quantity: Number(quantity),
-        });
-        if (!response?.success) {
-            console.warn(`ReduceStock warning [${productId} / ${weight}]:`, response?.message);
-        }
-        return response?.success || false;
-    } catch (error) {
-        console.error("Paymentservice gRPC ReduceStock error:", error.message);
-        return false;
-    }
+    return updateStockOverHttp("reduce", {
+        productId: String(productId),
+        weight: String(weight),
+        quantity: Number(quantity),
+    });
 };
 
-// Restore stock for a single item when an order is cancelled or COD fails.
 const restorestock = async (productId, weight, quantity) => {
-    try {
-        const client = getProductClient();
-        if (!client) return false;
-        const response = await callGrpc(client, "RestoreStock", {
-            productId: String(productId),
-            weight: String(weight),
-            quantity: Number(quantity),
-        });
-        if (!response?.success) {
-            console.warn(`RestoreStock warning [${productId} / ${weight}]:`, response?.message);
+    return updateStockOverHttp("restore", {
+        productId: String(productId),
+        weight: String(weight),
+        quantity: Number(quantity),
+    });
+};
+
+const adjustOrderStock = async (items, operation) => {
+    if (!Array.isArray(items) || items.length === 0 || !["reduce", "restore"].includes(operation)) {
+        return false;
+    }
+
+    const update = operation === "reduce" ? reducestock : restorestock;
+    const compensate = operation === "reduce" ? restorestock : reducestock;
+    const completed = [];
+
+    for (const item of items) {
+        const success = await update(item.productId, item.weight, item.quantity);
+        if (!success) {
+            for (const completedItem of completed.reverse()) {
+                const rolledBack = await compensate(
+                    completedItem.productId,
+                    completedItem.weight,
+                    completedItem.quantity
+                );
+                if (!rolledBack) {
+                    console.error(`Inventory rollback failed for ${completedItem.productId} / ${completedItem.weight}`);
+                }
+            }
+            return false;
         }
-        return response?.success || false;
+        completed.push(item);
+    }
+
+    return true;
+};
+
+const updateStockOverHttp = async (operation, payload) => {
+    if (!Envs.INTERNAL_GRPC_KEY) {
+        console.error("Paymentservice inventory update failed: INTERNAL_GRPC_KEY is not configured");
+        return false;
+    }
+
+    try {
+        const response = await fetch(
+            `${Envs.PRODUCT_API_URL}/internal/inventory/${operation}`,
+            {
+                method: "POST",
+                headers: {
+                    "content-type": "application/json",
+                    "x-internal-key": Envs.INTERNAL_GRPC_KEY,
+                },
+                body: JSON.stringify(payload),
+                signal: AbortSignal.timeout(10000),
+            }
+        );
+        const result = await response.json();
+        if (!response.ok || !result?.success) {
+            console.error(`Paymentservice inventory ${operation} failed:`, result?.message || `HTTP ${response.status}`);
+            return false;
+        }
+        return true;
     } catch (error) {
-        console.error("Paymentservice gRPC RestoreStock error:", error.message);
+        console.error(`Paymentservice inventory ${operation} HTTP error:`, error.message);
         return false;
     }
 };
@@ -338,4 +363,4 @@ const canceldelivery = async (orderId, reason) => {
     }
 };
 
-export { createdelivery, canceldelivery, getaddress, getcartitems, clearcart, getsingleproduct, reducestock, restorestock, getAdminMetrics };
+export { createdelivery, canceldelivery, getaddress, getcartitems, clearcart, getsingleproduct, reducestock, restorestock, adjustOrderStock, getAdminMetrics };

@@ -4,7 +4,7 @@ import mongoose from "mongoose";
 import PaymentModel from "../models/PaymentModel.js";
 import OrderModel from "../models/OrderModel.js";
 import Envs from "../utils/Envs.js";
-import { clearcart, reducestock, restorestock, canceldelivery, getAdminMetrics } from "../utils/grpcHelper.js";
+import { clearcart, adjustOrderStock, canceldelivery, getAdminMetrics } from "../utils/grpcHelper.js";
 import { dispatchDelivery } from "../utils/Deliverydispatch.js";
 
 // ---------- helpers ----------
@@ -239,15 +239,27 @@ const Verifypayment = async (req, res) => {
 
         // already verified, safe to call twice
         if (payment.paymentStatus === "SUCCESS") {
-            // repair a half-finished first call (payment saved but the order was not confirmed yet)
-            const repaired = await OrderModel.findOneAndUpdate(
-                { _id: payment.orderId, orderStatus: "PENDING_PAYMENT" },
-                { orderStatus: "PLACED" },
-                { new: true }
-            );
-            if (repaired) {
+            const order = await OrderModel.findOne({ _id: payment.orderId, userId });
+            if (!order) {
+                return res.status(404).json({ success: false, message: "Order not found !!!" });
+            }
+
+            const needsReservation = order.orderStatus === "PENDING_PAYMENT"
+                ? order.inventoryReserved !== true
+                : order.orderStatus === "PLACED" && order.inventoryReserved === false;
+            if (needsReservation) {
+                const reserved = await adjustOrderStock(order.items, "reduce");
+                if (!reserved) {
+                    return res.status(503).json({ success: false, message: "Payment is verified, but stock could not be reserved. Please retry." });
+                }
+                order.inventoryReserved = true;
+                await order.save();
+            }
+
+            if (order.orderStatus === "PENDING_PAYMENT") {
+                order.orderStatus = "PLACED";
+                await order.save();
                 await clearcart(userId, req.headers.authorization);
-                await Promise.allSettled(repaired.items.map((item) => reducestock(item.productId, item.weight, item.quantity)));
             }
 
             // no-op when the job already exists (the rider service keeps one job per order)
@@ -282,6 +294,20 @@ const Verifypayment = async (req, res) => {
             return res.status(409).json({ success: false, message: "This payment is already used !!!" });
         }
 
+        const order = await OrderModel.findOne({ _id: payment.orderId, userId });
+        if (!order || !["PENDING_PAYMENT", "PLACED"].includes(order.orderStatus)) {
+            return res.status(409).json({ success: false, message: "This order is not awaiting payment confirmation !!!" });
+        }
+
+        if (order.inventoryReserved !== true) {
+            const reserved = await adjustOrderStock(order.items, "reduce");
+            if (!reserved) {
+                return res.status(503).json({ success: false, message: "Payment was received, but stock could not be reserved. Please retry or contact support." });
+            }
+            order.inventoryReserved = true;
+            await order.save();
+        }
+
         payment.razorpay_payment_id = razorpay_payment_id;
         payment.razorpay_signature = razorpay_signature;
         payment.paymentStatus = "SUCCESS";
@@ -291,22 +317,11 @@ const Verifypayment = async (req, res) => {
         payment.failedAt = undefined;
         await payment.save();
 
-        // payment done -> confirm the order
-        const confirmedOrder = await OrderModel.findByIdAndUpdate(
-            payment.orderId,
-            { orderStatus: "PLACED" },
-            { new: true }
-        );
-        await clearcart(userId, req.headers.authorization);
-
-        // Reduce stock for every item in the order (fire-and-forget, non-fatal)
-        if (confirmedOrder?.items?.length) {
-            await Promise.allSettled(
-                confirmedOrder.items.map((item) =>
-                    reducestock(item.productId, item.weight, item.quantity)
-                )
-            );
+        if (order.orderStatus === "PENDING_PAYMENT") {
+            order.orderStatus = "PLACED";
+            await order.save();
         }
+        await clearcart(userId, req.headers.authorization);
 
         // paid + confirmed -> send to riders (never throws, retried automatically if the rider service is down)
         await dispatchDelivery(payment.orderId);
@@ -413,11 +428,14 @@ const Makecodfailed = async (req, res) => {
         );
 
         // Restore stock for every item since COD order was already confirmed (stock was reduced at placement)
-        if (cancelledOrder?.items?.length) {
-            await Promise.allSettled(
-                cancelledOrder.items.map((item) =>
-                    restorestock(item.productId, item.weight, item.quantity)
-                )
+        if (cancelledOrder?.items?.length && cancelledOrder.inventoryReserved !== false) {
+            const restored = await adjustOrderStock(cancelledOrder.items, "restore");
+            if (!restored) {
+                return res.status(503).json({ success: false, message: "COD order was cancelled, but stock restoration failed. Please retry." });
+            }
+            await OrderModel.updateOne(
+                { _id: cancelledOrder._id, inventoryReserved: { $ne: false } },
+                { $set: { inventoryReserved: false } }
             );
         }
 
