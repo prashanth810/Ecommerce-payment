@@ -4,7 +4,7 @@ import mongoose from "mongoose";
 import PaymentModel from "../models/PaymentModel.js";
 import OrderModel from "../models/OrderModel.js";
 import Envs from "../utils/Envs.js";
-import { clearcart, adjustOrderStock, canceldelivery, getAdminMetrics } from "../utils/grpcHelper.js";
+import { clearcart, adjustOrderStock, canceldelivery, getAdminMetrics, getUserById } from "../utils/grpcHelper.js";
 import { dispatchDelivery } from "../utils/Deliverydispatch.js";
 
 // ---------- helpers ----------
@@ -90,6 +90,79 @@ const getProductCategories = async (productIds) => {
     throw lastError || new Error("Product service is unavailable");
 };
 
+const getProductOwners = async (productIds) => {
+    const normalizeBaseUrl = (baseUrl) => {
+        const base = baseUrl.replace(/\/+$/, "");
+        return /\/api\/auth\/v2$/i.test(base) ? base : `${base}/api/auth/v2`;
+    };
+    const bases = process.env.NODE_ENV === "production"
+        ? [normalizeBaseUrl(Envs.PRODUCT_API_URL)]
+        : [
+            `http://localhost:${process.env.PRODUCT_SERVICE_PORT || 2001}/api/auth/v2`,
+            normalizeBaseUrl(Envs.PRODUCT_API_URL),
+        ];
+    const remainingIds = new Set(productIds.map(String));
+    const owners = new Map();
+    let lastError;
+    let hasValidResponse = false;
+
+    for (const baseUrl of [...new Set(bases)]) {
+        let page = 1;
+        let totalPages = 1;
+        try {
+            while (remainingIds.size && page <= totalPages) {
+                const response = await fetch(
+                    `${baseUrl}/allproducts?page=${page}&limit=500`,
+                    { signal: AbortSignal.timeout(20000) }
+                );
+                if (!response.ok) {
+                    const error = new Error(`Product service returned HTTP ${response.status}`);
+                    error.code = "PRODUCT_SERVICE_UNAVAILABLE";
+                    throw error;
+                }
+
+                const result = await response.json();
+                if (!result?.success || !Array.isArray(result.data)) {
+                    const error = new Error("Product service returned an invalid products list");
+                    error.code = "PRODUCT_SERVICE_UNAVAILABLE";
+                    throw error;
+                }
+
+                hasValidResponse = true;
+                totalPages = Math.max(1, Number(result.pagination?.totalPages) || 1);
+                for (const product of result.data) {
+                    const productId = String(product._id || product.id || "");
+                    if (!remainingIds.has(productId)) continue;
+                    const createdBy = product.createdby;
+                    const vendorId = String(
+                        typeof createdBy === "object"
+                            ? createdBy?._id || createdBy?.id || ""
+                            : createdBy || ""
+                    );
+                    if (vendorId) {
+                        owners.set(productId, vendorId);
+                        remainingIds.delete(productId);
+                    }
+                }
+
+                if (result.data.length === 0) break;
+                page += 1;
+            }
+        } catch (error) {
+            lastError = error;
+            console.error(`Product owner lookup failed for ${baseUrl}:`, error.message);
+        }
+
+        if (remainingIds.size === 0) break;
+    }
+
+    if (lastError && !hasValidResponse) {
+        lastError.code = lastError.code || "PRODUCT_SERVICE_UNAVAILABLE";
+        throw lastError;
+    }
+    return owners;
+};
+
 const parseDateOnly = (value) => {
     if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
     const date = new Date(`${value}T00:00:00.000Z`);
@@ -105,6 +178,83 @@ const makePeriod = (start, end) => {
         start,
         endExclusive,
     };
+};
+
+const getAnalyticsPeriod = ({ from, to, range } = {}) => {
+    if (from !== undefined || to !== undefined) {
+        const start = parseDateOnly(from);
+        const end = parseDateOnly(to);
+        return start && end && start <= end ? makePeriod(start, end) : null;
+    }
+
+    const days = { "7d": 7, "30d": 30, "90d": 90 }[range || "30d"];
+    if (!days) return null;
+
+    const DAY = 86400000;
+    const IST_OFFSET = 330 * 60 * 1000;
+    const today = new Date(Math.floor((Date.now() + IST_OFFSET) / DAY) * DAY);
+    const start = new Date(today.getTime() - (days - 1) * DAY);
+    return makePeriod(start, today);
+};
+
+const getAnalyticsDateFilter = (period) => {
+    const IST_OFFSET = 330 * 60 * 1000;
+    return {
+        $gte: new Date(period.start.getTime() - IST_OFFSET),
+        $lt: new Date(period.endExclusive.getTime() - IST_OFFSET),
+    };
+};
+
+const getAnalyticsBucketKey = (dateKey, unit) => {
+    const date = parseDateOnly(dateKey);
+    if (!date) return dateKey;
+
+    if (unit === "week") {
+        date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
+    } else if (unit === "month") {
+        date.setUTCDate(1);
+    }
+    return date.toISOString().slice(0, 10);
+};
+
+const getAnalyticsBuckets = (period) => {
+    const DAY = 86400000;
+    const end = new Date(period.endExclusive.getTime() - DAY);
+    const dayCount = Math.floor((end.getTime() - period.start.getTime()) / DAY) + 1;
+    const unit = dayCount <= 31 ? "day" : dayCount <= 180 ? "week" : "month";
+    const cursor = new Date(period.start);
+
+    if (unit === "week") {
+        cursor.setUTCDate(cursor.getUTCDate() - ((cursor.getUTCDay() + 6) % 7));
+    } else if (unit === "month") {
+        cursor.setUTCDate(1);
+    }
+
+    const buckets = [];
+    while (cursor <= end) {
+        const bucketStart = new Date(cursor);
+        const next = new Date(cursor);
+        if (unit === "day") next.setUTCDate(next.getUTCDate() + 1);
+        else if (unit === "week") next.setUTCDate(next.getUTCDate() + 7);
+        else next.setUTCMonth(next.getUTCMonth() + 1);
+
+        const from = new Date(Math.max(bucketStart.getTime(), period.start.getTime()));
+        const to = new Date(Math.min(next.getTime() - DAY, end.getTime()));
+        const labelDate = from;
+        const labelOptions = unit === "month"
+            ? { month: "short", year: "numeric", timeZone: "UTC" }
+            : { day: "numeric", month: "short", timeZone: "UTC" };
+
+        buckets.push({
+            key: bucketStart.toISOString().slice(0, 10),
+            from: from.toISOString().slice(0, 10),
+            to: to.toISOString().slice(0, 10),
+            label: new Intl.DateTimeFormat("en-IN", labelOptions).format(labelDate),
+        });
+        cursor.setTime(next.getTime());
+    }
+
+    return { unit, buckets };
 };
 
 const getComparisonPeriods = (from, to) => {
@@ -151,6 +301,15 @@ const getPercentageChange = (current, previous) => ({
 
 // COD status changes are only for staff (change the role names to match your auth)
 const COD_ROLES = ["admin", "delivery"];
+const ANALYTICS_ORDER_STATUSES = [
+    "PLACED",
+    "CONFIRMED",
+    "PROCESSING",
+    "PACKED",
+    "SHIPPED",
+    "OUT_FOR_DELIVERY",
+    "DELIVERED",
+];
 
 // ---------- create payment ----------
 // the client only sends orderId; amount, method and razorpay order come from the saved order
@@ -662,6 +821,422 @@ const getweeklyrevenue = async (req, res) => {
     }
 };
 
+// ---------- analytics KPI cards (admin) ----------
+const getAnalyticsKpis = async (req, res) => {
+    if (req?.user?.role !== "admin") {
+        return res.status(403).json({ success: false, message: "You are not authorized. Only admin can access this endpoint." });
+    }
+
+    const period = getAnalyticsPeriod(req.query);
+    if (!period) {
+        return res.status(400).json({
+            success: false,
+            message: "Provide a valid YYYY-MM-DD from/to range, or use range 7d, 30d, or 90d.",
+        });
+    }
+
+    try {
+        const dateFilter = getAnalyticsDateFilter(period);
+
+        const [paymentMetrics, orderResults] = await Promise.all([
+            PaymentModel.aggregate([
+                {
+                    $match: {
+                        paymentStatus: { $in: ["SUCCESS", "REFUND"] },
+                        isPaid: true,
+                        paymentDate: dateFilter,
+                    },
+                },
+                {
+                    $group: {
+                        _id: null,
+                        capturedValue: { $sum: "$ammount" },
+                        paidOrders: { $sum: 1 },
+                    },
+                },
+            ]),
+            OrderModel.aggregate([
+                {
+                    $match: {
+                        createdAt: dateFilter,
+                        orderStatus: { $ne: "PENDING_PAYMENT" },
+                    },
+                },
+                {
+                    $facet: {
+                        totals: [
+                            {
+                                $group: {
+                                    _id: null,
+                                    totalOrders: { $sum: 1 },
+                                    cancelledOrders: {
+                                        $sum: { $cond: [{ $eq: ["$orderStatus", "CANCELLED"] }, 1, 0] },
+                                    },
+                                    fulfilledOrders: {
+                                        $sum: { $cond: [{ $eq: ["$orderStatus", "DELIVERED"] }, 1, 0] },
+                                    },
+                                    eligibleOrders: {
+                                        $sum: { $cond: [{ $ne: ["$orderStatus", "CANCELLED"] }, 1, 0] },
+                                    },
+                                },
+                            },
+                        ],
+                        customers: [
+                            { $match: { orderStatus: { $ne: "CANCELLED" } } },
+                            { $group: { _id: "$userId", orderCount: { $sum: 1 } } },
+                            {
+                                $group: {
+                                    _id: null,
+                                    totalCustomers: { $sum: 1 },
+                                    repeatCustomers: {
+                                        $sum: { $cond: [{ $gt: ["$orderCount", 1] }, 1, 0] },
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            ]),
+        ]);
+
+        const payment = paymentMetrics[0] || { capturedValue: 0, paidOrders: 0 };
+        const orders = orderResults[0]?.totals[0] || {
+            totalOrders: 0,
+            cancelledOrders: 0,
+            fulfilledOrders: 0,
+            eligibleOrders: 0,
+        };
+        const customers = orderResults[0]?.customers[0] || {
+            totalCustomers: 0,
+            repeatCustomers: 0,
+        };
+        const asPercent = (value, total) => total ? Number(((value / total) * 100).toFixed(1)) : 0;
+        const kpis = [
+            {
+                label: "Average order value",
+                value: payment.paidOrders
+                    ? Number((payment.capturedValue / payment.paidOrders).toFixed(2))
+                    : 0,
+                format: "currency",
+            },
+            {
+                label: "Repeat customer rate",
+                value: asPercent(customers.repeatCustomers, customers.totalCustomers),
+                format: "percent",
+            },
+            {
+                label: "Order fulfilment rate",
+                value: asPercent(orders.fulfilledOrders, orders.eligibleOrders),
+                format: "percent",
+            },
+            {
+                label: "Cancellation rate",
+                value: asPercent(orders.cancelledOrders, orders.totalOrders),
+                format: "percent",
+            },
+        ];
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                range: req.query.from ? "custom" : req.query.range || "30d",
+                period: {
+                    from: period.from,
+                    to: period.to,
+                },
+                kpis,
+            },
+        });
+    } catch (error) {
+        console.error("Admin analytics KPI error:", error.message);
+        return serverError(res);
+    }
+};
+
+const getRevenueOrdersAnalytics = async (req, res) => {
+    if (req?.user?.role !== "admin") {
+        return res.status(403).json({ success: false, message: "You are not authorized. Only admin can access this endpoint." });
+    }
+
+    const period = getAnalyticsPeriod(req.query);
+    if (!period) {
+        return res.status(400).json({ success: false, message: "Provide valid inclusive from and to dates in YYYY-MM-DD format." });
+    }
+
+    try {
+        const { unit, buckets } = getAnalyticsBuckets(period);
+        const rows = await OrderModel.aggregate([
+            {
+                $match: {
+                    createdAt: getAnalyticsDateFilter(period),
+                    orderStatus: { $in: ANALYTICS_ORDER_STATUSES },
+                },
+            },
+            {
+                $group: {
+                    _id: {
+                        $dateToString: {
+                            format: "%Y-%m-%d",
+                            date: "$createdAt",
+                            timezone: "+05:30",
+                        },
+                    },
+                    revenue: { $sum: "$total" },
+                    orders: { $sum: 1 },
+                },
+            },
+        ]);
+        const totalsByBucket = new Map(buckets.map(({ key }) => [key, { revenue: 0, orders: 0 }]));
+
+        for (const row of rows) {
+            const key = getAnalyticsBucketKey(row._id, unit);
+            const totals = totalsByBucket.get(key);
+            if (!totals) continue;
+            totals.revenue += row.revenue || 0;
+            totals.orders += row.orders || 0;
+        }
+
+        return res.status(200).json({
+            success: true,
+            data: buckets.map((bucket) => ({
+                label: bucket.label,
+                revenue: Number(totalsByBucket.get(bucket.key).revenue.toFixed(2)),
+                orders: totalsByBucket.get(bucket.key).orders,
+            })),
+        });
+    } catch (error) {
+        console.error("Admin revenue and orders analytics error:", error.message);
+        return serverError(res);
+    }
+};
+
+const getCustomerGrowthAnalytics = async (req, res) => {
+    if (req?.user?.role !== "admin") {
+        return res.status(403).json({ success: false, message: "You are not authorized. Only admin can access this endpoint." });
+    }
+
+    const period = getAnalyticsPeriod(req.query);
+    if (!period) {
+        return res.status(400).json({ success: false, message: "Provide valid inclusive from and to dates in YYYY-MM-DD format." });
+    }
+
+    try {
+        const { unit, buckets } = getAnalyticsBuckets(period);
+        const [orderRows, userMetrics] = await Promise.all([
+            OrderModel.aggregate([
+                {
+                    $match: {
+                        createdAt: getAnalyticsDateFilter(period),
+                        orderStatus: { $in: ANALYTICS_ORDER_STATUSES },
+                    },
+                },
+                {
+                    $group: {
+                        _id: {
+                            date: {
+                                $dateToString: {
+                                    format: "%Y-%m-%d",
+                                    date: "$createdAt",
+                                    timezone: "+05:30",
+                                },
+                            },
+                            userId: "$userId",
+                        },
+                        orders: { $sum: 1 },
+                    },
+                },
+            ]),
+            Promise.all(buckets.map((bucket) => getAdminMetrics({
+                fromDate: bucket.from,
+                toDate: bucket.to,
+            }))),
+        ]);
+
+        const activeUserIds = [...new Map(
+            orderRows.map((row) => [String(row._id.userId), row._id.userId])
+        ).values()];
+        const firstOrders = activeUserIds.length
+            ? await OrderModel.aggregate([
+                {
+                    $match: {
+                        userId: { $in: activeUserIds },
+                        createdAt: { $lt: getAnalyticsDateFilter(period).$lt },
+                        orderStatus: { $in: ANALYTICS_ORDER_STATUSES },
+                    },
+                },
+                {
+                    $group: {
+                        _id: "$userId",
+                        firstOrder: { $min: "$createdAt" },
+                    },
+                },
+            ])
+            : [];
+        const firstOrderByUser = new Map(
+            firstOrders.map((row) => [String(row._id), row.firstOrder])
+        );
+        const usersByBucket = new Map(buckets.map(({ key }) => [key, new Map()]));
+        for (const row of orderRows) {
+            const key = getAnalyticsBucketKey(row._id.date, unit);
+            const users = usersByBucket.get(key);
+            if (!users) continue;
+            const userId = String(row._id.userId);
+            users.set(userId, (users.get(userId) || 0) + row.orders);
+        }
+
+        return res.status(200).json({
+            success: true,
+            data: buckets.map((bucket, index) => {
+                const bucketStart = new Date(
+                    parseDateOnly(bucket.from).getTime() - 330 * 60 * 1000
+                );
+                const users = usersByBucket.get(bucket.key);
+                const returning = [...users.entries()].filter(([userId, orders]) =>
+                    orders > 1 || firstOrderByUser.get(userId) < bucketStart
+                ).length;
+
+                return {
+                    label: bucket.label,
+                    newUsers: Number(userMetrics[index]?.totalUsers || 0),
+                    returning,
+                };
+            }),
+        });
+    } catch (error) {
+        console.error("Admin customer growth analytics error:", error.message);
+        if (error.code === grpc.status.UNAVAILABLE || error.code === grpc.status.DEADLINE_EXCEEDED) {
+            return res.status(503).json({
+                success: false,
+                message: "Authservice is currently unavailable. Please try again.",
+            });
+        }
+        return serverError(res);
+    }
+};
+
+const getCategorySalesAnalytics = async (req, res) => {
+    if (req?.user?.role !== "admin") {
+        return res.status(403).json({ success: false, message: "You are not authorized. Only admin can access this endpoint." });
+    }
+
+    const period = getAnalyticsPeriod(req.query);
+    if (!period) {
+        return res.status(400).json({ success: false, message: "Provide valid inclusive from and to dates in YYYY-MM-DD format." });
+    }
+
+    try {
+        const rows = await OrderModel.aggregate([
+            {
+                $match: {
+                    createdAt: getAnalyticsDateFilter(period),
+                    orderStatus: { $in: ANALYTICS_ORDER_STATUSES },
+                },
+            },
+            { $unwind: "$items" },
+            { $match: { "items.status": { $ne: "CANCELLED" } } },
+            {
+                $group: {
+                    _id: {
+                        $cond: [
+                            { $eq: [{ $ifNull: ["$items.category", ""] }, ""] },
+                            "Uncategorized",
+                            "$items.category",
+                        ],
+                    },
+                    sales: { $sum: { $multiply: ["$items.price", "$items.quantity"] } },
+                },
+            },
+            { $sort: { sales: -1 } },
+        ]);
+        const totalSales = rows.reduce((sum, row) => sum + row.sales, 0);
+
+        return res.status(200).json({
+            success: true,
+            data: rows.map((row) => ({
+                name: row._id,
+                value: totalSales
+                    ? Number(((row.sales / totalSales) * 100).toFixed(1))
+                    : 0,
+                sales: Number(row.sales.toFixed(2)),
+            })),
+        });
+    } catch (error) {
+        console.error("Admin category sales analytics error:", error.message);
+        return serverError(res);
+    }
+};
+
+const getTopVendorsAnalytics = async (req, res) => {
+    if (req?.user?.role !== "admin") {
+        return res.status(403).json({ success: false, message: "You are not authorized. Only admin can access this endpoint." });
+    }
+
+    const period = getAnalyticsPeriod(req.query);
+    if (!period) {
+        return res.status(400).json({ success: false, message: "Provide valid inclusive from and to dates in YYYY-MM-DD format." });
+    }
+
+    try {
+        const productSales = await OrderModel.aggregate([
+            {
+                $match: {
+                    createdAt: getAnalyticsDateFilter(period),
+                    orderStatus: { $in: ANALYTICS_ORDER_STATUSES },
+                },
+            },
+            { $unwind: "$items" },
+            { $match: { "items.status": { $ne: "CANCELLED" } } },
+            {
+                $group: {
+                    _id: "$items.productId",
+                    revenue: { $sum: { $multiply: ["$items.price", "$items.quantity"] } },
+                },
+            },
+        ]);
+
+        if (!productSales.length) {
+            return res.status(200).json({ success: true, data: [] });
+        }
+
+        const owners = await getProductOwners(productSales.map(({ _id }) => String(_id)));
+        const revenueByVendor = new Map();
+        for (const product of productSales) {
+            const vendorId = owners.get(String(product._id)) || "unknown";
+            revenueByVendor.set(vendorId, (revenueByVendor.get(vendorId) || 0) + product.revenue);
+        }
+
+        const rankedVendors = [...revenueByVendor.entries()]
+            .sort((left, right) => right[1] - left[1])
+            .slice(0, 5);
+        const vendors = await Promise.all(rankedVendors.map(async ([vendorId, revenue]) => {
+            if (vendorId === "unknown") {
+                return { name: "Vendor unavailable", revenue: Number(revenue.toFixed(2)) };
+            }
+
+            const vendor = await getUserById(vendorId);
+            return {
+                name: vendor?.storeName || vendor?.username || `Vendor ${vendorId.slice(-6)}`,
+                revenue: Number(revenue.toFixed(2)),
+            };
+        }));
+
+        return res.status(200).json({ success: true, data: vendors });
+    } catch (error) {
+        console.error("Admin top vendors analytics error:", error.message);
+        if (
+            error.code === grpc.status.UNAVAILABLE
+            || error.code === grpc.status.DEADLINE_EXCEEDED
+            || error.code === "PRODUCT_SERVICE_UNAVAILABLE"
+        ) {
+            return res.status(503).json({
+                success: false,
+                message: "A required analytics service is currently unavailable. Please try again.",
+            });
+        }
+        return serverError(res);
+    }
+};
+
 // ---------- top selling categories (admin) ----------
 const gettopcategories = async (req, res) => {
     if (req?.user?.role !== "admin") {
@@ -757,4 +1332,19 @@ const gettopcategories = async (req, res) => {
     }
 };
 
-export { Createpayment, Verifypayment, Failpayment, Makecodpaid, Makecodfailed, Getpayment,gettotalrevenue, getweeklyrevenue, gettopcategories };
+export {
+    Createpayment,
+    Verifypayment,
+    Failpayment,
+    Makecodpaid,
+    Makecodfailed,
+    Getpayment,
+    gettotalrevenue,
+    getweeklyrevenue,
+    getAnalyticsKpis,
+    getRevenueOrdersAnalytics,
+    getCustomerGrowthAnalytics,
+    getCategorySalesAnalytics,
+    getTopVendorsAnalytics,
+    gettopcategories,
+};

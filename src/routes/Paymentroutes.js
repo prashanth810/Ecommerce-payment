@@ -11,6 +11,11 @@ import {
     Getpayment,
     gettotalrevenue,
     getweeklyrevenue,
+    getAnalyticsKpis,
+    getRevenueOrdersAnalytics,
+    getCustomerGrowthAnalytics,
+    getCategorySalesAnalytics,
+    getTopVendorsAnalytics,
     gettopcategories,
 } from "../controllers/Paymentcontrollers.js";
 
@@ -373,6 +378,214 @@ Paymentroute.get(
     Ratelimit(60 * 1000, 10, 5 * 60 * 1000),
     Authmiddleware,
     gettopcategories
+);
+
+/**
+ * @swagger
+ * /api/auth/v5/payment/analytics:
+ *   get:
+ *     summary: Get admin analytics KPI cards
+ *     description: Returns average order value, repeat customer rate, fulfilment rate, and cancellation rate for the selected Indian calendar range. Provide from and to together for a custom period, or use range for a preset.
+ *     tags:
+ *       - Payment
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: range
+ *         required: false
+ *         schema:
+ *           type: string
+ *           enum: [7d, 30d, 90d]
+ *           default: 30d
+ *         description: Number of calendar days to include, including today.
+ *       - in: query
+ *         name: from
+ *         required: false
+ *         schema:
+ *           type: string
+ *           format: date
+ *         description: Inclusive first date. Provide with to for a custom period.
+ *       - in: query
+ *         name: to
+ *         required: false
+ *         schema:
+ *           type: string
+ *           format: date
+ *         description: Inclusive last date. Provide with from for a custom period.
+ *     responses:
+ *       200:
+ *         description: Analytics KPIs fetched successfully
+ *         content:
+ *           application/json:
+ *             example:
+ *               success: true
+ *               data:
+ *                 range: 30d
+ *                 period:
+ *                   from: "2026-12-01"
+ *                   to: "2026-12-30"
+ *                 kpis:
+ *                   - label: Average order value
+ *                     value: 1250.5
+ *                     format: currency
+ *                   - label: Repeat customer rate
+ *                     value: 38.4
+ *                     format: percent
+ *                   - label: Order fulfilment rate
+ *                     value: 96.2
+ *                     format: percent
+ *                   - label: Cancellation rate
+ *                     value: 2.9
+ *                     format: percent
+ *       400:
+ *         description: Unsupported range
+ *       401:
+ *         description: Token missing or invalid
+ *       403:
+ *         description: Only admin can access
+ *       429:
+ *         description: Too many requests
+ *       500:
+ *         description: Internal server error
+ */
+Paymentroute.get(
+    "/payment/analytics",
+    Ratelimit(60 * 1000, 30, 5 * 60 * 1000),
+    Authmiddleware,
+    getAnalyticsKpis
+);
+
+/**
+ * @swagger
+ * /api/auth/v5/payment/analytics/revenue-orders:
+ *   get:
+ *     summary: Get revenue and orders chart data
+ *     tags: [Payment]
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: from
+ *         required: true
+ *         schema: { type: string, format: date }
+ *       - in: query
+ *         name: to
+ *         required: true
+ *         schema: { type: string, format: date }
+ *     responses:
+ *       200:
+ *         description: Revenue and order counts grouped by day, week, or month according to the selected period.
+ *       400:
+ *         description: Invalid or incomplete date range
+ *       403:
+ *         description: Only admin can access
+ */
+Paymentroute.get(
+    "/payment/analytics/revenue-orders",
+    Ratelimit(60 * 1000, 30, 5 * 60 * 1000),
+    Authmiddleware,
+    getRevenueOrdersAnalytics
+);
+
+/**
+ * @swagger
+ * /api/auth/v5/payment/analytics/customer-growth:
+ *   get:
+ *     summary: Get customer growth chart data
+ *     tags: [Payment]
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: from
+ *         required: true
+ *         schema: { type: string, format: date }
+ *       - in: query
+ *         name: to
+ *         required: true
+ *         schema: { type: string, format: date }
+ *     responses:
+ *       200:
+ *         description: New users and repeat customers grouped by day, week, or month.
+ *       400:
+ *         description: Invalid or incomplete date range
+ *       403:
+ *         description: Only admin can access
+ *       503:
+ *         description: Authservice is unavailable
+ */
+Paymentroute.get(
+    "/payment/analytics/customer-growth",
+    Ratelimit(60 * 1000, 30, 5 * 60 * 1000),
+    Authmiddleware,
+    getCustomerGrowthAnalytics
+);
+
+/**
+ * @swagger
+ * /api/auth/v5/payment/analytics/category-sales:
+ *   get:
+ *     summary: Get sales by category chart data
+ *     tags: [Payment]
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: from
+ *         required: true
+ *         schema: { type: string, format: date }
+ *       - in: query
+ *         name: to
+ *         required: true
+ *         schema: { type: string, format: date }
+ *     responses:
+ *       200:
+ *         description: Sales percentages and values by category.
+ *       400:
+ *         description: Invalid or incomplete date range
+ *       403:
+ *         description: Only admin can access
+ */
+Paymentroute.get(
+    "/payment/analytics/category-sales",
+    Ratelimit(60 * 1000, 30, 5 * 60 * 1000),
+    Authmiddleware,
+    getCategorySalesAnalytics
+);
+
+/**
+ * @swagger
+ * /api/auth/v5/payment/analytics/top-vendors:
+ *   get:
+ *     summary: Get top vendors by revenue chart data
+ *     tags: [Payment]
+ *     security:
+ *       - BearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: from
+ *         required: true
+ *         schema: { type: string, format: date }
+ *       - in: query
+ *         name: to
+ *         required: true
+ *         schema: { type: string, format: date }
+ *     responses:
+ *       200:
+ *         description: Up to five vendors ordered by revenue for the selected period.
+ *       400:
+ *         description: Invalid or incomplete date range
+ *       403:
+ *         description: Only admin can access
+ *       503:
+ *         description: Productservice or Authservice is unavailable
+ */
+Paymentroute.get(
+    "/payment/analytics/top-vendors",
+    Ratelimit(60 * 1000, 30, 5 * 60 * 1000),
+    Authmiddleware,
+    getTopVendorsAnalytics
 );
 
 // get my payment for an order

@@ -77,6 +77,13 @@ const getAdminMetrics = async ({ fromDate, toDate } = {}) => {
     return response;
 };
 
+const getUserById = async (userId) => {
+    const response = await callGrpc(getAuthClient(), "GetUserById", {
+        userId: String(userId),
+    });
+    return response?.success ? response.data : null;
+};
+
 // Address lookup uses the authenticated HTTP API so order placement does not
 // depend on the address service's separately configured gRPC endpoint.
 const getaddress = async (userId, addressId, authorization) => {
@@ -383,4 +390,16 @@ const canceldelivery = async (orderId, reason) => {
     }
 };
 
-export { createdelivery, canceldelivery, getaddress, getcartitems, clearcart, getsingleproduct, reducestock, restorestock, adjustOrderStock, getAdminMetrics };
+export {
+    createdelivery,
+    canceldelivery,
+    getaddress,
+    getcartitems,
+    clearcart,
+    getsingleproduct,
+    reducestock,
+    restorestock,
+    adjustOrderStock,
+    getAdminMetrics,
+    getUserById,
+};
