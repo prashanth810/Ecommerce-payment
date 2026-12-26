@@ -23,11 +23,8 @@ const API_BASE = "/api/auth/v5";
 // so every user shares ONE rate-limit bucket.
 app.set("trust proxy", 1);
 
-// cors updated
 const allowedOrigins = new Set([
     "https://livefarmering.vercel.app",
-    "https://livefarmering.vercel.app/admin",
-    "https://livefarmering.vercel.app/vendor",
     "http://localhost:5173",
     "http://localhost:3000",
 ]);
