@@ -54,6 +54,15 @@ const options = {
                     },
                 },
 
+                MetricChange: {
+                    type: "object",
+                    properties: {
+                        percentChange: { type: "number", nullable: true, example: -2.4 },
+                        direction: { type: "string", enum: ["up", "down", "flat"], example: "down" },
+                        label: { type: "string", example: "vs last month" },
+                    },
+                },
+
                 OrderItem: {
                     type: "object",
                     properties: {

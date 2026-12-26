@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+package auth;
+
+service AuthService {
+  rpc GetUserById (GetUserRequest) returns (UserResponse);
+  rpc GetAdminMetrics (AdminMetricsRequest) returns (AdminMetricsResponse);
+}
+
+message GetUserRequest {
+  string userId = 1;
+}
+
+message UserData {
+  string id = 1;
+  string username = 2;
+  string email = 3;
+  string phone = 4;
+  string role = 5;
+  string storeName = 6;
+}
+
+message UserResponse {
+  bool success = 1;
+  string message = 2;
+  UserData data = 3;
+}
+
+message AdminMetricsRequest {
+  string fromDate = 1;
+  string toDate = 2;
+}
+
+message AdminMetricsResponse {
+  bool success = 1;
+  string message = 2;
+  int64 totalUsers = 3;
+  int64 activeVendors = 4;
+  int64 suspendedVendors = 5;
+}

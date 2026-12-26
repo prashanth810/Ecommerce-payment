@@ -3,7 +3,7 @@ import Razorpay from "razorpay";
 import OrderModel from "../models/OrderModel.js";
 import PaymentModel from "../models/PaymentModel.js";
 import Envs from "../utils/Envs.js";
-import { getaddress, getcartitems, getsingleproduct, clearcart, reducestock, restorestock, canceldelivery } from "../utils/grpcHelper.js";
+import { getaddress, getcartitems, getsingleproduct, clearcart, adjustOrderStock, canceldelivery } from "../utils/grpcHelper.js";
 import { dispatchDelivery } from "../utils/Deliverydispatch.js";
 import { createInvoicePdf, getInvoiceNumber } from "../utils/invoicePdf.js";
 
@@ -185,6 +185,7 @@ const Placeorder = async (req, res) => {
             items.push({
                 productId: pid,
                 name: product.name,
+                category: product.category || "Uncategorized",
                 weight: variant.weight,
                 price: Number(variant.selling_price),
                 quantity: qty,
@@ -229,29 +230,56 @@ const Placeorder = async (req, res) => {
             tax,
             total,
             paymentMethod,
+            inventoryReserved: false,
             estimatedDeliveryFrom,
             estimatedDeliveryTo,
             orderStatus: paymentMethod === "COD" ? "PLACED" : "PENDING_PAYMENT",
         });
 
         if (paymentMethod === "COD") {
-            await PaymentModel.create({
-                userId,
-                orderId: order._id,
-                ammount: total,
-                paymentMethod: "COD",
-                paymentStatus: "PENDING",
-                isPaid: false,
-                is_refund: false,
-            });
-            await clearcart(userId, req.headers.authorization);
+            // Stock stays reduced ONLY if the whole order succeeds
+            let stockReduced = false;
+            try {
+                stockReduced = await adjustOrderStock(items, "reduce");
 
-            // Reduce stock for every ordered item (fire-and-forget, non-fatal)
-            await Promise.allSettled(
-                items.map((item) =>
-                    reducestock(item.productId, item.weight, item.quantity)
-                )
-            );
+                if (stockReduced) {
+                    await PaymentModel.create({
+                        userId,
+                        orderId: order._id,
+                        ammount: total,
+                        paymentMethod: "COD",
+                        paymentStatus: "PENDING",
+                        isPaid: false,
+                        is_refund: false,
+                    });
+
+                    order.inventoryReserved = true;
+                    await order.save();
+                }
+            } catch (codError) {
+                // something failed after the stock was reduced -> put it back and close the order
+                const restored = stockReduced ? await adjustOrderStock(items, "restore") : true;
+                if (!restored) {
+                    console.error("Stock restore failed, fix manually. Order:", String(order._id));
+                }
+                await OrderModel.updateOne(
+                    { _id: order._id },
+                    { $set: { orderStatus: "CANCELLED", inventoryReserved: !restored } }
+                );
+                await PaymentModel.updateOne(
+                    { orderId: order._id, paymentStatus: "PENDING" },
+                    { $set: { paymentStatus: "FAILED", failureReason: "Order could not be completed", failedAt: new Date() } }
+                );
+                throw codError;
+            }
+
+            if (!stockReduced) {
+                // nothing was decreased -> just close the order
+                await OrderModel.updateOne({ _id: order._id }, { $set: { orderStatus: "CANCELLED" } });
+                return res.status(503).json({ success: false, message: "Could not reserve product stock. Please try again." });
+            }
+
+            await clearcart(userId, req.headers.authorization);
 
             // COD is confirmed right now -> send it to the riders (never throws, retried automatically if the rider service is down)
             await dispatchDelivery(order._id);
@@ -295,6 +323,10 @@ const Placeorder = async (req, res) => {
                 },
             });
         } catch (rzpError) {
+            if (order.inventoryReserved) {
+                await adjustOrderStock(items, "restore");
+                order.inventoryReserved = false;
+            }
             order.orderStatus = "CANCELLED";
             await order.save();
             return res.status(502).json({ success: false, message: "Unable to start the payment. Please try again." });
@@ -458,6 +490,25 @@ const Cancelorder = async (req, res) => {
             });
         }
 
+        const cancelledWithReservedStock = await OrderModel.findOne({
+            _id: orderId,
+            userId,
+            orderStatus: "CANCELLED",
+            cancelledAt: { $exists: true },
+            inventoryReserved: true,
+        });
+        if (cancelledWithReservedStock) {
+            const restored = await adjustOrderStock(cancelledWithReservedStock.items, "restore");
+            if (!restored) {
+                return res.status(503).json({ success: false, message: "Order is cancelled, but stock restoration is still pending. Please retry." });
+            }
+            await OrderModel.updateOne(
+                { _id: orderId, inventoryReserved: true },
+                { $set: { inventoryReserved: false } }
+            );
+            return res.status(200).json({ success: true, message: "Stock restored for the cancelled order !!!" });
+        }
+
         // ================= B) placed order, not shipped yet =================
         // The delivery is cancelled FIRST. If the rider already picked the parcel up, the cancel is refused,
         // so the order, the rider and the delivery can never disagree.
@@ -540,14 +591,19 @@ const Cancelorder = async (req, res) => {
         }
 
         // give the stock back (one failure must not break the cancel)
-        const restock = await Promise.allSettled(
-            order.items.map((item) => restorestock(String(item.productId), item.weight, item.quantity))
-        );
-        restock.forEach((r, i) => {
-            if (r.status === "rejected") {
-                console.error("Restock failed:", String(order._id), order.items[i].productId, r.reason?.message);
+        if (order.inventoryReserved !== false) {
+            if (order.inventoryReserved !== true) {
+                await OrderModel.updateOne({ _id: order._id }, { $set: { inventoryReserved: true } });
             }
-        });
+            const restored = await adjustOrderStock(order.items, "restore");
+            if (!restored) {
+                return res.status(503).json({ success: false, message: "Order is cancelled, but stock restoration is still pending. Please retry." });
+            }
+            await OrderModel.updateOne(
+                { _id: order._id, inventoryReserved: true },
+                { $set: { inventoryReserved: false } }
+            );
+        }
 
         const message =
             refund.status === "INITIATED"
@@ -570,5 +626,5 @@ const Cancelorder = async (req, res) => {
 
 // old name kept so existing routes / imports don't break
 const Cancelpendingorder = Cancelorder;
-
+ 
 export { Placeorder, Getmyorders, Getsingleorder, Cancelorder, Cancelpendingorder, Getinvoice };
