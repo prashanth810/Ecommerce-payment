@@ -25,6 +25,8 @@ app.set("trust proxy", 1);
 
 const allowedOrigins = new Set([
     "https://livefarmering.vercel.app",
+    "https://livefarmering.vercel.app/admin",
+    "https://livefarmering.vercel.app/vendor",
     "http://localhost:5173",
     "http://localhost:3000",
 ]);
